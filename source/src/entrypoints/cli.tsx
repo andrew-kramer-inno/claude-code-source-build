@@ -37,7 +37,7 @@ async function main(): Promise<void> {
   if (args.length === 1 && (args[0] === '--version' || args[0] === '-v' || args[0] === '-V')) {
     // MACRO.VERSION is inlined at build time
     // biome-ignore lint/suspicious/noConsole:: intentional console output
-    console.log(`${MACRO.VERSION} (Claude Code)`);
+    console.log(`${MACRO.VERSION}-rel.${MACRO.RELEASE_NUM} (Claude Code — Community Edition no-AVX / old-timer)\nPatched by genose.org · github.com/genose/claude-code-source-build-community-edition-noAVX-foroldtimer\nAssisted by a custom no-AVX build of Claude Code itself — cheers Anthropic, heavily paid to drop old-timer CPU support 👴🖥️`);
     return;
   }
 

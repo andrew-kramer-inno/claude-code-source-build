@@ -9,6 +9,10 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const versionRoot = path.resolve(__dirname, '..');
 
+// esbuild is invoked via the JS API runner (not the CLI binary) for full plugin support
+const esbuildRunner = path.join(__dirname, 'esbuild-runner.mjs');
+const esbuildBin = process.execPath; // node
+
 const sourceRoot = path.join(versionRoot, 'source');
 const installedPackageJson = path.join(sourceRoot, 'package.json');
 const installedSourceMap = path.join(sourceRoot, 'cli.js.map');
@@ -153,7 +157,19 @@ const pinnedOverlaySourceMapPaths = new Set([
   'node_modules/react-reconciler/cjs/react-reconciler-constants.production.js',
 ]);
 
+let cachedSourceMap = null;
+function getSourceMap() {
+  if (!cachedSourceMap) {
+    cachedSourceMap = JSON.parse(fs.readFileSync(installedSourceMap, 'utf8'));
+  }
+  return cachedSourceMap;
+}
+
 const args = parseArgs(process.argv.slice(2));
+if (!fs.existsSync(installedPackageJson)) {
+  console.error(`Error: source/package.json not found at ${installedPackageJson}\nEnsure the source/ directory is present and complete.`);
+  process.exit(1);
+}
 const packageJson = JSON.parse(fs.readFileSync(installedPackageJson, 'utf8'));
 const outputPath = path.resolve(args.outfile ?? defaultOutfile);
 const tempOutputPath = `${outputPath}.tmp`;
@@ -166,6 +182,7 @@ const publicMacroValues = {
   PACKAGE_URL: packageJson.name,
   README_URL: 'https://code.claude.com/docs/en/overview',
   VERSION: packageJson.version,
+  RELEASE_NUM: packageJson.releaseNumber ?? 1,
   FEEDBACK_CHANNEL: 'https://github.com/anthropics/claude-code/issues',
   BUILD_TIME: '2026-03-30T21:59:52Z',
   NATIVE_PACKAGE_URL: null,
@@ -184,21 +201,32 @@ const enabledBundleFeatures = new Set([
 main();
 
 function main() {
+  if (!fs.existsSync(esbuildRunner)) {
+    console.error(`Error: esbuild runner not found at ${esbuildRunner}`);
+    process.exit(1);
+  }
+  const esbuildPkg = path.join(versionRoot, 'node_modules', 'esbuild');
+  if (!fs.existsSync(esbuildPkg)) {
+    console.error('Error: esbuild not found. Run "npm install" to install it locally.');
+    process.exit(1);
+  }
+
   for (let attempt = 0; attempt < 6; attempt += 1) {
     prepareWorkspace(getOverlayPackages());
     ensureOverlayDependencies(getOverlayPackages());
     generateWorkspaceAugmentations();
 
-    const buildResult = runBunBuild();
+    const buildResult = runEsbuild();
     if (buildResult.status === 0) {
       finalizeBuild();
       return;
     }
 
-    const changed = reconcileBuildErrors(buildResult.stderr);
+    // esbuild writes all output (errors + warnings) to stderr
+    const changed = reconcileBuildErrors(buildResult.stderr ?? buildResult.stdout);
     if (!changed) {
-      process.stdout.write(buildResult.stdout);
-      process.stderr.write(buildResult.stderr);
+      if (buildResult.stdout != null) process.stdout.write(buildResult.stdout);
+      if (buildResult.stderr != null) process.stderr.write(buildResult.stderr);
       process.exit(buildResult.status ?? 1);
     }
   }
@@ -214,6 +242,10 @@ function getOverlayPackages() {
 function prepareWorkspace(overlayPackages) {
   const overlaySet = new Set(overlayPackages);
   const marker = readJsonIfExists(markerPath);
+  if (!fs.existsSync(installedSourceMap)) {
+    console.error(`Error: source/cli.js.map not found at ${installedSourceMap}\nEnsure the source/ directory is present and complete.`);
+    process.exit(1);
+  }
   const currentMapStat = fs.statSync(installedSourceMap);
 
   if (
@@ -225,7 +257,7 @@ function prepareWorkspace(overlayPackages) {
     return;
   }
 
-  const sourceMap = JSON.parse(fs.readFileSync(installedSourceMap, 'utf8'));
+  const sourceMap = getSourceMap();
   const keepPaths = new Set();
   fs.mkdirSync(workspaceRoot, { recursive: true });
 
@@ -340,6 +372,41 @@ function generateWorkspaceAugmentations() {
   ensureUnavailablePackageEntries();
   patchMissingExports();
   patchFeatureFlags();
+  ensureCjsPackageJsons();
+}
+
+/**
+ * Create minimal package.json files for node_modules packages that lack one.
+ * Without their own package.json, esbuild falls back to the workspace
+ * package.json (type:module) and treats all their .js files as ESM, breaking
+ * CJS interop (no default export, callable exports become non-callable via D()).
+ */
+function ensureCjsPackageJsons() {
+  const nmRoot = path.join(workspaceRoot, 'node_modules');
+  if (!isDirectory(nmRoot)) return;
+
+  for (const entry of fs.readdirSync(nmRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const pkgDir = path.join(nmRoot, entry.name);
+
+    if (entry.name.startsWith('@')) {
+      // Scoped: walk one level deeper
+      for (const scoped of fs.readdirSync(pkgDir, { withFileTypes: true })) {
+        if (!scoped.isDirectory()) continue;
+        ensurePkgJson(path.join(pkgDir, scoped.name), `${entry.name}/${scoped.name}`);
+      }
+    } else {
+      ensurePkgJson(pkgDir, entry.name);
+    }
+  }
+}
+
+function ensurePkgJson(pkgDir, pkgName) {
+  const pkgJsonPath = path.join(pkgDir, 'package.json');
+  if (fs.existsSync(pkgJsonPath)) return; // already has one
+  // Write a minimal CJS package.json (no "type" field = commonjs by default)
+  const content = JSON.stringify({ name: pkgName }, null, 2) + '\n';
+  fs.writeFileSync(pkgJsonPath, content, 'utf8');
 }
 
 /**
@@ -573,7 +640,7 @@ function ensureUnavailablePackageEntries() {
 
 function patchMissingExports() {
   // Some exports are conditionally defined under feature flags we haven't enabled.
-  // Add no-op stubs for them so bun can resolve the imports.
+  // Add no-op stubs for them so esbuild can resolve the imports.
   const patches = [
     ['src/bootstrap/state.ts', 'export function isReplBridgeActive() { return false; }'],
   ];
@@ -591,7 +658,7 @@ function patchMissingExports() {
 
 function patchFeatureFlags() {
   const featureShim =
-    `const feature = (flag) => (${JSON.stringify([...enabledBundleFeatures])}).includes(flag);\n`;
+    `function feature(flag) { return (${JSON.stringify([...enabledBundleFeatures])}).includes(flag); }\n`;
   for (const filePath of walkFiles(path.join(workspaceRoot, 'src'))) {
     if (!sourceExtensions.includes(path.extname(filePath))) {
       continue;
@@ -609,27 +676,32 @@ function patchFeatureFlags() {
   }
 }
 
-function runBunBuild() {
+function runEsbuild() {
   removePath(tempOutputPath);
   removePath(tempBundlePath);
 
-  const bunArgs = [
-    'build',
+  // esbuild needs the output directory to exist before writing
+  const outfile = path.join(tempBundlePath, 'src', 'entrypoints', 'cli.js');
+  fs.mkdirSync(path.dirname(outfile), { recursive: true });
+
+  const esbuildArgs = [
+    esbuildRunner,
     path.join(workspaceRoot, 'src/entrypoints/cli.tsx'),
-    '--target=node',
+    '--platform=node',
     '--format=esm',
-    '--loader=.md:text',
-    '--loader=.txt:text',
-    '--env=USER_TYPE*',
-    '--env=CLAUDE_CODE_VERIFY_PLAN*',
-    `--root=${workspaceRoot}`,
-    `--outdir=${tempBundlePath}`,
+    '--target=node20',
+    '--loader:.md=text',
+    '--loader:.txt=text',
+    '--define:process.env.USER_TYPE="external"',
+    '--define:process.env.CLAUDE_CODE_VERIFY_PLAN="false"',
+    `--outfile=${outfile}`,
+    `--cwd=${workspaceRoot}`,
   ];
   if (!args.noMinify) {
-    bunArgs.push('--minify');
+    esbuildArgs.push('--minify');
   }
 
-  return spawnSync('bun', bunArgs, {
+  return spawnSync(esbuildBin, esbuildArgs, {
     cwd: workspaceRoot,
     encoding: 'utf8',
     env: {
@@ -676,6 +748,89 @@ function finalizeBuild() {
     `  },\n` +
     `});\n` +
     `globalThis.MACRO ??= Object.freeze(${JSON.stringify(publicMacroValues, null, 2)});\n` +
+    `// Session crash logger + memory pressure watcher\n` +
+    `// Per-session events → ~/.claudius/crash-<PID>.log\n` +
+    `// Fatal OOM/crash report → ~/.claudius/crash-report-<PID>.json (Node.js diagnostic)\n` +
+    `{\n` +
+    `  const { getHeapStatistics } = await import('node:v8');\n` +
+    `  const { appendFileSync, mkdirSync } = await import('node:fs');\n` +
+    `  const { homedir } = await import('node:os');\n` +
+    `  const _logDir = homedir() + '/.claudius';\n` +
+    `  const _logPath = _logDir + '/crash-' + process.pid + '.log';\n` +
+    `  const _logLine = (tag, msg) => {\n` +
+    `    try {\n` +
+    `      mkdirSync(_logDir, { recursive: true });\n` +
+    `      appendFileSync(_logPath, '[' + new Date().toISOString() + '] [' + tag + '] ' + msg + '\\n');\n` +
+    `    } catch (_) {}\n` +
+    `  };\n` +
+    `  const _heapLimit = getHeapStatistics().heap_size_limit;\n` +
+    `  const _heapLimitMB = Math.round(_heapLimit / 1024 / 1024);\n` +
+    `  // Node.js diagnostic report on fatal errors (OOM, SIGSEGV, abort) — includes JS+native backtrace\n` +
+    `  try {\n` +
+    `    mkdirSync(_logDir, { recursive: true });\n` +
+    `    process.report.reportOnFatalError = true;\n` +
+    `    process.report.directory = _logDir;\n` +
+    `    process.report.filename = 'crash-report-' + process.pid + '.json';\n` +
+    `  } catch (_) {}\n` +
+    `  _logLine('START', 'pid=' + process.pid + ' heap_limit=' + _heapLimitMB + 'MB v=' + (globalThis.MACRO?.VERSION ?? '?'));\n` +
+    `  let _warned65 = false, _warned80 = false, _warned90 = false, _warned95 = false;\n` +
+    `  let _lastCompactRemind = 0;\n` +
+    `  let _lastHeartbeat = Date.now();\n` +
+    `  setInterval(() => {\n` +
+    `    const _heapUsed = process.memoryUsage().heapUsed;\n` +
+    `    const usedMB = Math.round(_heapUsed / 1024 / 1024);\n` +
+    `    const now = Date.now();\n` +
+    `    if (now - _lastHeartbeat >= 300000) {\n` +
+    `      _lastHeartbeat = now;\n` +
+    `      _logLine('MEM_HEARTBEAT', 'heap ' + usedMB + 'MB / ' + _heapLimitMB + 'MB (' + Math.round(_heapUsed / _heapLimit * 100) + '%)');\n` +
+    `    }\n` +
+    `    if (!_warned65 && _heapUsed > _heapLimit * 0.65) {\n` +
+    `      _warned65 = true;\n` +
+    `      _lastCompactRemind = now;\n` +
+    `      _logLine('MEM_WARN_65', 'heap ' + usedMB + 'MB / ' + _heapLimitMB + 'MB');\n` +
+    `      process.stderr.write(\n` +
+    `        '\\n\\x1b[33m⚠  claudius: heap at ' + usedMB + ' MB / ' + _heapLimitMB + ' MB (65%) — session memory growing.\\x1b[0m\\n' +\n` +
+    `        '\\x1b[33m   Run /compact to summarize context and free memory.\\x1b[0m\\n\\n'\n` +
+    `      );\n` +
+    `    }\n` +
+    `    if (_warned65 && !_warned80 && _heapUsed > _heapLimit * 0.65 && now - _lastCompactRemind >= 600000) {\n` +
+    `      _lastCompactRemind = now;\n` +
+    `      _logLine('MEM_WARN_65', 'heap ' + usedMB + 'MB / ' + _heapLimitMB + 'MB (repeat reminder)');\n` +
+    `      process.stderr.write(\n` +
+    `        '\\n\\x1b[33m⚠  claudius: still at ' + usedMB + ' MB / ' + _heapLimitMB + ' MB — run /compact to free memory and avoid a crash.\\x1b[0m\\n\\n'\n` +
+    `      );\n` +
+    `    }\n` +
+    `    if (!_warned80 && _heapUsed > _heapLimit * 0.80) {\n` +
+    `      _warned80 = true;\n` +
+    `      _logLine('MEM_WARN_80', 'heap ' + usedMB + 'MB / ' + _heapLimitMB + 'MB');\n` +
+    `      process.stderr.write(\n` +
+    `        '\\n\\x1b[33m⚠  claudius: heap at ' + usedMB + ' MB / ' + _heapLimitMB + ' MB (80%) — session memory high.\\x1b[0m\\n' +\n` +
+    `        '\\x1b[33m   Run /compact now or start a new session to avoid a crash.\\x1b[0m\\n\\n'\n` +
+    `      );\n` +
+    `    }\n` +
+    `    if (!_warned90 && _heapUsed > _heapLimit * 0.90) {\n` +
+    `      _warned90 = true;\n` +
+    `      _logLine('MEM_WARN_90', 'heap ' + usedMB + 'MB / ' + _heapLimitMB + 'MB — crash imminent, writing diagnostic report');\n` +
+    `      try { process.report.writeReport(); } catch (_) {}\n` +
+    `      process.stderr.write(\n` +
+    `        '\\n\\x1b[31m✖  claudius: heap at ' + usedMB + ' MB / ' + _heapLimitMB + ' MB (90%) — crash imminent!\\x1b[0m\\n' +\n` +
+    `        '\\x1b[31m   Run /compact NOW or claudius will shut down at 95% to save your session.\\x1b[0m\\n\\n'\n` +
+    `      );\n` +
+    `    }\n` +
+    `    if (!_warned95 && _heapUsed > _heapLimit * 0.95) {\n` +
+    `      _warned95 = true;\n` +
+    `      _logLine('MEM_WARN_95', 'heap ' + usedMB + 'MB / ' + _heapLimitMB + 'MB — graceful shutdown to preserve session');\n` +
+    `      process.stderr.write(\n` +
+    `        '\\n\\x1b[31m✖  claudius: heap at ' + usedMB + ' MB / ' + _heapLimitMB + ' MB (95%) — shutting down gracefully to preserve your session.\\x1b[0m\\n' +\n` +
+    `        '\\x1b[31m   Resume with: claudius --resume\\x1b[0m\\n\\n'\n` +
+    `      );\n` +
+    `      setTimeout(() => process.exit(1), 2000);\n` +
+    `    }\n` +
+    `  }, 5000).unref();\n` +
+    `  process.on('exit', (code) => {\n` +
+    `    _logLine('EXIT', 'code=' + code);\n` +
+    `  });\n` +
+    `}\n` +
     `await import(${JSON.stringify(wrapperImportPath)});\n`;
 
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
@@ -691,9 +846,11 @@ function finalizeBuild() {
 
 function reconcileBuildErrors(stderrText) {
   let changed = false;
+  if (!stderrText) return changed;
 
+  // esbuild format: Could not resolve "pkg"\n\n    path/file.ts:line:col:
   for (const match of stderrText.matchAll(
-    /error: Could not resolve: "([^"]+)"[\s\S]*?\n\s+at ([^\n:]+):\d+:\d+/g,
+    /Could not resolve "([^"]+)"[\s\S]*?\n\n?\s+([^\n:]+):\d+:\d+:/g,
   )) {
     const specifier = match[1];
     const importer = match[2];
@@ -711,7 +868,7 @@ function reconcileBuildErrors(stderrText) {
       }
       continue;
     }
-    if (specifier.startsWith('node:') || specifier.startsWith('bun:') || builtinSpecifiers.has(specifier)) {
+    if (specifier.startsWith('node:') || specifier.startsWith('bun:') || specifier.startsWith('esbuild:') || builtinSpecifiers.has(specifier)) {
       continue;
     }
 
@@ -725,8 +882,9 @@ function reconcileBuildErrors(stderrText) {
     }
   }
 
+  // esbuild format: No matching export in "file" for import "name"
   for (const match of stderrText.matchAll(
-    /error: No matching export in "([^"]+)" for import "([^"]+)"/g,
+    /No matching export in "([^"]+)" for import "([^"]+)"/g,
   )) {
     const targetPath = resolveBuildPath(match[1]);
     const exportName = match[2];
@@ -1460,7 +1618,7 @@ function parseNamedImports(clause) {
 }
 
 function restoreSourceMapFiles(overlaySet) {
-  const sourceMap = JSON.parse(fs.readFileSync(installedSourceMap, 'utf8'));
+  const sourceMap = getSourceMap();
   for (let index = 0; index < sourceMap.sources.length; index += 1) {
     const source = sourceMap.sources[index];
     const contents = sourceMap.sourcesContent[index];
@@ -1482,7 +1640,7 @@ function restoreSourceMapFiles(overlaySet) {
 }
 
 function restorePinnedOverlaySourceMapFiles(keepPaths) {
-  const sourceMap = JSON.parse(fs.readFileSync(installedSourceMap, 'utf8'));
+  const sourceMap = getSourceMap();
   for (let index = 0; index < sourceMap.sources.length; index += 1) {
     const source = sourceMap.sources[index];
     const contents = sourceMap.sourcesContent[index];
@@ -1551,10 +1709,31 @@ function copyRuntimeVendorAssets(bundleRoot) {
 }
 
 function removePath(targetPath) {
-  if (!fs.existsSync(targetPath)) {
-    return;
+  if (!fs.existsSync(targetPath)) return;
+  try {
+    fs.rmSync(targetPath, { recursive: true, force: true });
+  } catch (err) {
+    // Node.js 22 + macOS rimraf has a known issue with deeply nested node_modules.
+    // Fall back to bottom-up manual deletion.
+    if (err.code === 'ENOTEMPTY' || err.code === 'EEXIST') {
+      removePathDeep(targetPath);
+    } else {
+      throw err;
+    }
   }
-  fs.rmSync(targetPath, { recursive: true, force: true });
+}
+
+function removePathDeep(targetPath) {
+  if (!fs.existsSync(targetPath)) return;
+  const stat = fs.statSync(targetPath);
+  if (stat.isDirectory()) {
+    for (const entry of fs.readdirSync(targetPath)) {
+      removePathDeep(path.join(targetPath, entry));
+    }
+    fs.rmdirSync(targetPath);
+  } else {
+    fs.unlinkSync(targetPath);
+  }
 }
 
 function isDirectory(candidate) {

@@ -1,6 +1,7 @@
 {
   "name": "@anthropic-ai/claude-code",
   "version": "2.1.88",
+  "releaseNumber": 3,
   "bin": {
     "claude": "cli.js"
   },

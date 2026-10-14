@@ -3,6 +3,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "bun ./scripts/build-cli.mjs"
+    "build": "node ./scripts/build-cli.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "latest"
   }
 }
